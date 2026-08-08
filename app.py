@@ -1,5 +1,5 @@
 import os
-import pickle
+import joblib
 import numpy as np
 import streamlit as st
 
@@ -72,12 +72,9 @@ def load_model():
             + MODEL_PATH
         )
 
-    with open(
-        MODEL_PATH,
-        "rb"
-    ) as f:
-
-        model = pickle.load(f)
+    # The trained RandomForestClassifier was saved with joblib.
+    # Use joblib.load() instead of pickle.load().
+    model = joblib.load(MODEL_PATH)
 
     return model
 
@@ -384,7 +381,7 @@ st.title(
 
 st.write(
     """
-This research prototype uses a trained XGBoost model to classify
+This research prototype uses a trained Random Forest model to classify
 EEG signals into four experimental classes.
 """
 )
@@ -474,6 +471,22 @@ if uploaded_file is not None:
             # ------------------------------------------------
 
             model = load_model()
+
+            # ------------------------------------------------
+            # MODEL COMPATIBILITY CHECK
+            # ------------------------------------------------
+
+            if not hasattr(model, "predict"):
+                raise TypeError(
+                    "The loaded model does not provide a predict() method."
+                )
+
+            if features.shape[1] != getattr(model, "n_features_in_", features.shape[1]):
+                raise ValueError(
+                    f"Feature mismatch: the app generated {features.shape[1]} "
+                    f"features per segment, but the trained model expects "
+                    f"{model.n_features_in_}."
+                )
 
             # ------------------------------------------------
             # PREDICT

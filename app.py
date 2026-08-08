@@ -203,30 +203,122 @@ def segment_signal(
 
 
 # ============================================================
-# HAMMING WINDOW
+# 24-FEATURE EEG EXTRACTION
 # ============================================================
+# IMPORTANT:
+# The deployed Random Forest was trained with 24 input features.
+# The previous app used the complete rFFT of a 512-sample segment,
+# which produces 257 features (512//2 + 1) and therefore could not
+# be passed to the trained model.
+#
+# This function deliberately returns EXACTLY 24 values:
+# 6 frequency bands x 4 spectral descriptors.
+#
+# The six bands are:
+# delta, theta, alpha, beta, gamma and total (0.5-40 Hz).
+# For each band we calculate:
+#   1. absolute band power
+#   2. relative band power
+#   3. spectral centroid
+#   4. spectral spread
+#
+# Keep this function identical to the feature extraction used during
+# model training for scientifically valid predictions.
 
-def apply_hamming(segment):
+EEG_BANDS = {
+    "delta": (0.5, 4.0),
+    "theta": (4.0, 8.0),
+    "alpha": (8.0, 13.0),
+    "beta": (13.0, 30.0),
+    "gamma": (30.0, 40.0),
+    "total": (0.5, 40.0),
+}
 
-    return (
-        segment *
-        np.hamming(len(segment))
+
+def extract_24_features(segment, fs=FS):
+    segment = np.asarray(segment, dtype=float)
+
+    # Power spectral density using a one-sided FFT.
+    window = np.hamming(len(segment))
+    windowed = segment * window
+
+    spectrum = np.fft.rfft(windowed)
+    frequencies = np.fft.rfftfreq(len(windowed), d=1.0 / fs)
+
+    power = np.abs(spectrum) ** 2
+
+    features = []
+
+    total_mask = (
+        (frequencies >= 0.5) &
+        (frequencies <= 40.0)
     )
 
+    total_power = float(np.sum(power[total_mask])) + 1e-12
 
-# ============================================================
-# FFT FEATURE EXTRACTION
-# ============================================================
+    for low, high in EEG_BANDS.values():
 
-def extract_fft(segment):
+        mask = (
+            (frequencies >= low) &
+            (frequencies < high)
+        )
 
-    fft_values = np.fft.rfft(
-        segment
+        band_freq = frequencies[mask]
+        band_power_values = power[mask]
+
+        if band_power_values.size == 0:
+            absolute_power = 0.0
+            relative_power = 0.0
+            centroid = 0.0
+            spread = 0.0
+        else:
+            absolute_power = float(np.sum(band_power_values))
+            relative_power = float(
+                absolute_power / total_power
+            )
+
+            weighted_sum = float(
+                np.sum(band_freq * band_power_values)
+            )
+
+            centroid = (
+                weighted_sum / (absolute_power + 1e-12)
+            )
+
+            spread = float(
+                np.sqrt(
+                    np.sum(
+                        ((band_freq - centroid) ** 2)
+                        * band_power_values
+                    )
+                    / (absolute_power + 1e-12)
+                )
+            )
+
+        features.extend([
+            absolute_power,
+            relative_power,
+            centroid,
+            spread,
+        ])
+
+    result = np.asarray(features, dtype=np.float64)
+
+    if result.shape[0] != 24:
+        raise RuntimeError(
+            f"Internal feature extraction error: generated "
+            f"{result.shape[0]} features instead of 24."
+        )
+
+    # Prevent NaN/Inf from reaching the Random Forest.
+    result = np.nan_to_num(
+        result,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0
     )
 
-    return np.abs(
-        fft_values
-    )
+    return result
 
 
 # ============================================================
@@ -343,31 +435,25 @@ def preprocess_signal(signal):
         )
 
     # --------------------------------------------------------
-    # FFT FEATURES
+    # 24 FEATURES PER SEGMENT
     # --------------------------------------------------------
 
     features = []
 
     for segment in segments:
 
-        windowed_segment = (
-            apply_hamming(
-                segment
-            )
-        )
-
-        fft_features = (
-            extract_fft(
-                windowed_segment
-            )
+        segment_features = extract_24_features(
+            segment,
+            fs=FS
         )
 
         features.append(
-            fft_features
+            segment_features
         )
 
     return np.asarray(
-        features
+        features,
+        dtype=np.float64
     )
 
 
@@ -466,6 +552,12 @@ if uploaded_file is not None:
                 f"Features per segment: {features.shape[1]}"
             )
 
+            if features.shape[1] != 24:
+                raise ValueError(
+                    f"The preprocessing pipeline must generate 24 features, "
+                    f"but generated {features.shape[1]}."
+                )
+
             # ------------------------------------------------
             # LOAD MODEL
             # ------------------------------------------------
@@ -506,32 +598,60 @@ if uploaded_file is not None:
             # FINAL PREDICTION
             # ------------------------------------------------
 
-            # Majority vote across EEG segments
-
-            counts = np.bincount(
-                predictions.astype(int),
-                minlength=4
-            )
-
-            final_class = int(
-                np.argmax(counts)
-            )
-
-            final_name = CLASS_NAMES[
-                final_class
-            ]
-
-            # Average probability
-
-            mean_probabilities = (
-                probabilities.mean(
-                    axis=0
+            # Majority vote across EEG segments.
+            model_classes = np.asarray(
+                getattr(
+                    model,
+                    "classes_",
+                    np.unique(predictions)
                 )
             )
 
+            unique_predictions, vote_counts = np.unique(
+                predictions,
+                return_counts=True
+            )
+
+            winning_index = int(
+                np.argmax(vote_counts)
+            )
+
+            final_class = unique_predictions[
+                winning_index
+            ]
+
+            # Convert NumPy integer labels to normal Python ints
+            # when possible so CLASS_NAMES can be used safely.
+            try:
+                final_class_int = int(final_class)
+            except (TypeError, ValueError):
+                final_class_int = final_class
+
+            final_name = CLASS_NAMES.get(
+                final_class_int,
+                str(final_class)
+            )
+
+            # Average probability across all segments.
+            mean_probabilities = (
+                probabilities.mean(axis=0)
+            )
+
+            # Find the probability column belonging to the
+            # winning model class.
+            matching_columns = np.where(
+                model_classes == final_class
+            )[0]
+
+            if len(matching_columns) == 0:
+                raise ValueError(
+                    "The predicted class is not present in the "
+                    "model's classes_ array."
+                )
+
             confidence = (
                 mean_probabilities[
-                    final_class
+                    matching_columns[0]
                 ] * 100
             )
 
@@ -580,24 +700,34 @@ if uploaded_file is not None:
                 "Class Probabilities"
             )
 
-            for class_id in range(4):
+            for column, class_id in enumerate(model_classes):
+
+                try:
+                    class_id_int = int(class_id)
+                except (TypeError, ValueError):
+                    class_id_int = class_id
+
+                class_name = CLASS_NAMES.get(
+                    class_id_int,
+                    str(class_id)
+                )
 
                 probability = (
-                    mean_probabilities[
-                        class_id
-                    ] * 100
+                    mean_probabilities[column] * 100
                 )
 
                 st.write(
-                    f"{CLASS_NAMES[class_id]}: "
+                    f"{class_name}: "
                     f"{probability:.2f}%"
                 )
 
                 st.progress(
                     float(
-                        mean_probabilities[
-                            class_id
-                        ]
+                        np.clip(
+                            mean_probabilities[column],
+                            0.0,
+                            1.0
+                        )
                     )
                 )
 
@@ -609,11 +739,24 @@ if uploaded_file is not None:
                 "Segment-Level Prediction"
             )
 
-            for class_id in range(4):
+            for class_id in model_classes:
+
+                try:
+                    class_id_int = int(class_id)
+                except (TypeError, ValueError):
+                    class_id_int = class_id
+
+                class_name = CLASS_NAMES.get(
+                    class_id_int,
+                    str(class_id)
+                )
+
+                count = int(
+                    np.sum(predictions == class_id)
+                )
 
                 st.write(
-                    f"{CLASS_NAMES[class_id]}: "
-                    f"{counts[class_id]} segments"
+                    f"{class_name}: {count} segments"
                 )
 
             # ------------------------------------------------
